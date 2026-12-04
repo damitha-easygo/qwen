@@ -1,0 +1,23 @@
+# build output
+qwen
+*.o
+*.dSYM/
+
+# model files and checkpoints (large; re-create with the export scripts)
+*.bin
+*.q4
+*.q4.progress
+*.safetensors
+*.safetensors.part
+hf/
+moderate_embeddings*.npz
+
+# agent workspace (shared with the sandbox)
+workspace/
+
+# python / editor / OS
+.venv/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
