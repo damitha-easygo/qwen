@@ -2,16 +2,30 @@ CC      = cc
 CFLAGS  = -O3 -march=native -std=c11 -Wall -Wextra
 LDFLAGS = -lm -pthread
 
-qwen: qwen.c qwen4.h
-	$(CC) $(CFLAGS) -o qwen qwen.c $(LDFLAGS)
+PROGRAMS = scalar/qwen qwen2/qwen2 qwen3/qwen3 qwen4/qwen4 agent/agent
+
+all: $(PROGRAMS)
+
+scalar/qwen: scalar/qwen.c
+	$(CC) $(CFLAGS) -o $@ $< -lm
+
+qwen2/qwen2: qwen2/qwen2.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+qwen3/qwen3: qwen3/qwen3.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+qwen4/qwen4: qwen4/qwen4.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+agent/agent: agent/agent.c agent/qwen4.h
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+# Docker image for ./agent/agent --tools
+sandbox:
+	docker build -t qwen-sandbox agent/sandbox/
 
 clean:
-	rm -f qwen
+	rm -f $(PROGRAMS)
 
-.PHONY: clean
-
-# Build the Docker image used by `./qwen model.bin --tools`
-sandbox:
-	docker build -t qwen-sandbox sandbox/
-
-.PHONY: sandbox
+.PHONY: all sandbox clean

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Torch-free exporter: Hugging Face Qwen2 / Qwen2.5 / Qwen3 checkpoint dir -> qwen.c .bin
+Qwen2 / Qwen2.5 Hugging Face checkpoint -> .bin file for qwen2.c
 
 Reads config.json, tokenizer.json, tokenizer_config.json and *.safetensors
 directly (only needs numpy). Writes format version 3.
 
 Usage:
-    python3 export_hf.py <hf_model_dir> <out.bin> [max_seq=2048]
+    python3 export.py <hf_model_dir> <out.bin> [max_seq=2048]
 
 Format v3 (little-endian):
     uint32 magic=0x716B656E, uint32 version=3
@@ -105,6 +105,9 @@ def export(model_dir, out_path, max_seq=2048):
     flags = 0
     if (p.format(0) + "self_attn.q_proj.bias") in st: flags |= FLAG_QKV_BIAS
     if (p.format(0) + "self_attn.q_norm.weight") in st: flags |= FLAG_QK_NORM
+
+    if flags != FLAG_QKV_BIAS:
+        sys.exit("this checkpoint is not a Qwen2 / Qwen2.5 model (use ../qwen3/export.py)")
 
     print(f"{cfg.get('model_type')}: dim={dim} hidden={hidden} layers={nl} heads={nh} "
           f"kv={nkv} head={hs} vocab={vs} seq={seq} theta={theta:g} eps={eps:g} flags={flags}")

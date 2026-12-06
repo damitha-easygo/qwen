@@ -1,11 +1,11 @@
-// qwen.c -- Qwen2.5 / Qwen3 / Qwen4-MoE inference in pure C on the CPU.
-// No libraries beyond libc, libm and pthreads. Qwen4 support lives in qwen4.h.
+// agent.c -- chat and agent app for Qwen2.5, Qwen3 and Qwen4 models in one program.
+// The model code is the same as in ../qwen2, ../qwen3 and ../qwen4 (Qwen4 lives in qwen4.h);
+// this file adds a multi-line line editor and an agent mode that writes files and runs
+// commands in a Docker sandbox.
 //
-// Build:  make
-// Export: python3 export_hf.py <hf_dir> qwen3-8b.bin               (Qwen2.5 / Qwen3)
-//         python3 export_qwen4.py <hf_dir> qwen4-35b-a3b.q4 ...     (Qwen4 MoE)
-// Run:    ./qwen qwen3-8b.bin                 interactive chat
-//         ./qwen qwen4-35b-a3b.q4 --tools     agent with a Docker sandbox (see README.md)
+// Build:  make            (from the repository root)
+// Run:    ./agent/agent model.bin                interactive chat
+//         ./agent/agent model.q4 --tools         agent with a Docker sandbox (see README.md)
 
 #include <stdio.h>
 #include <stdlib.h>

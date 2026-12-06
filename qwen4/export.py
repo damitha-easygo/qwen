@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Qwen4 MoE (Qwen4MoeForConditionalGeneration, text part) -> qwen.c ".q4" model file.
+Qwen4 MoE (Qwen4MoeForConditionalGeneration, text part) -> ".q4" model file for qwen4.c.
 
 Weights are written as int8 with one f16 scale per 32 values ("Q8"), small
 tensors (norms, gates, conv kernels) as float32. Only numpy is needed.
@@ -11,7 +11,7 @@ converted and deleted one by one (peak extra disk = one shard, ~3.5 GB).
 Interrupted runs resume where they stopped.
 
 Usage:
-    python3 export_qwen4.py <hf_dir> <out.q4> [--repo Qwen/Qwen4-35B-A3B] [--stream] [--f32]
+    python3 export.py <hf_dir> <out.q4> [--repo Qwen/Qwen4-35B-A3B] [--stream] [--f32]
 
   <hf_dir>   folder with config.json, tokenizer.json (the tokenizer-compat one),
              tokenizer_config.json and model.safetensors.index.json (or *.safetensors)
@@ -27,7 +27,7 @@ File layout (little-endian):
                                 u8 ndim, i64 shape[ndim], u64 data_off, u64 scale_off
                               u64 tok_off, u64 tok_len
     tensors: 64-byte aligned. Q8: int8 data (rows*cols), then f16 scales (rows*cols/32)
-    tokenizer blob: as in qwen.c v3 + i32 special_start, i32 ignore_merges, i32 eot_id
+    tokenizer blob: vocab, merges, i32 bos, i32 eos, i32 special_start, i32 ignore_merges, i32 eot_id
 """
 import sys, os, json, struct, glob, subprocess, math, time
 import numpy as np
