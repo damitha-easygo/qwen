@@ -1246,7 +1246,9 @@ static int transcribe(Model *m, const Tokenizer *t, const float *audio_emb, int 
     free(pre); free(suf); free(emb);
 
     // Output format is:  language <LANG><asr_text><transcript>
-    // Collect the transcript into out; route the language header to stderr.
+    // Collect the transcript into out; the language header goes to stderr only
+    // when QWEN3ASR_VERBOSE is set (it is noise for library/filter use).
+    int verbose = getenv("QWEN3ASR_VERBOSE") != NULL;
     int len = 0;
     int in_text = (t->asr_text < 0);   // if the marker is absent, keep everything
     for (int i = 0; i < max_tokens && pos < s->context; i++) {
@@ -1256,7 +1258,7 @@ static int transcribe(Model *m, const Tokenizer *t, const float *audio_emb, int 
         else if (in_text) {
             const Piece *pc = &t->pieces[tok];
             if (len + pc->len < out_size) { memcpy(out + len, pc->bytes, pc->len); len += pc->len; }
-        } else {
+        } else if (verbose) {
             fwrite(t->pieces[tok].bytes, 1, t->pieces[tok].len, stderr);
             fflush(stderr);
         }
