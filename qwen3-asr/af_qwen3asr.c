@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 #include "libavutil/avutil.h"
 #include "libavutil/opt.h"
@@ -35,13 +36,15 @@
 
 #define QWEN3ASR_SAMPLE_RATE 16000
 #define TEXT_CAP (1 << 16)
+#define STITCH_MAX 64            // committed words kept for overlap matching
 
 typedef struct Qwen3AsrContext {
     const AVClass *class;
     char *model_path;
     char *destination;
     char *format;
-    int64_t queue;               // window size (microseconds, AV_OPT_TYPE_DURATION)
+    int64_t queue;               // context window size (us, AV_OPT_TYPE_DURATION)
+    int64_t step;                // overlap step (us); 0 = disjoint windows
 
     Qwen3Asr *asr;
     char *text;                  // transcript scratch
@@ -50,6 +53,11 @@ typedef struct Qwen3AsrContext {
     int buffer_cap;              // samples
     int buffer_fill;             // samples
     int64_t buffer_start_ms;
+
+    int step_samples;            // step in samples (0 = disabled)
+    int since_last;              // new samples since the last sliding transcription
+    char *cw[STITCH_MAX];        // recently committed words (for stitching)
+    int ncw;
 
     int eof;
     int64_t next_pts;
@@ -76,6 +84,7 @@ static av_cold int init(AVFilterContext *ctx)
     if (!s->audio_buffer)
         return AVERROR(ENOMEM);
 
+    s->step_samples = s->step > 0 ? av_rescale(s->step, QWEN3ASR_SAMPLE_RATE, AV_TIME_BASE) : 0;
     s->next_pts = AV_NOPTS_VALUE;
 
     if (s->destination && strcmp("", s->destination)) {
@@ -87,8 +96,9 @@ static av_cold int init(AVFilterContext *ctx)
         }
     }
 
-    av_log(ctx, AV_LOG_INFO, "Qwen3-ASR filter initialized: model %s, window %" PRId64 " ms\n",
-           s->model_path, s->queue / 1000);
+    av_log(ctx, AV_LOG_INFO, "Qwen3-ASR filter initialized: model %s, window %" PRId64 " ms%s\n",
+           s->model_path, s->queue / 1000,
+           s->step_samples ? " (overlapping)" : "");
     return 0;
 }
 
@@ -99,8 +109,114 @@ static av_cold void uninit(AVFilterContext *ctx)
         qwen3asr_free(s->asr);
     av_freep(&s->audio_buffer);
     av_freep(&s->text);
+    for (int i = 0; i < s->ncw; i++)
+        av_freep(&s->cw[i]);
     if (s->avio_context)
         avio_closep(&s->avio_context);
+}
+
+// lazy load: once, in the instance that actually processes audio
+static int ensure_loaded(AVFilterContext *ctx)
+{
+    Qwen3AsrContext *s = ctx->priv;
+    if (s->asr)
+        return 0;
+    s->asr = qwen3asr_load(s->model_path, 0, 0);   // 0 threads => all performance cores
+    if (!s->asr) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to load Qwen3-ASR model: %s\n", s->model_path);
+        return AVERROR(EIO);
+    }
+    s->text = av_malloc(TEXT_CAP);
+    return s->text ? 0 : AVERROR(ENOMEM);
+}
+
+// --- overlapping (sliding window) transcription with word-level stitching ----
+
+static int word_eq(const char *a, const char *b)
+{
+    char na[48], nb[48];
+    int i = 0, j = 0;
+    for (; *a && i < (int)sizeof na - 1; a++) if (isalnum((unsigned char)*a)) na[i++] = tolower((unsigned char)*a);
+    for (; *b && j < (int)sizeof nb - 1; b++) if (isalnum((unsigned char)*b)) nb[j++] = tolower((unsigned char)*b);
+    na[i] = nb[j] = 0;
+    return na[0] && !strcmp(na, nb);
+}
+
+static int split_words(char *buf, char **words, int max)
+{
+    int n = 0;
+    char *p = buf;
+    while (*p && n < max) {
+        while (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r') p++;
+        if (!*p) break;
+        words[n++] = p;
+        while (*p && *p != ' ' && *p != '\n' && *p != '\t' && *p != '\r') p++;
+        if (*p) *p++ = 0;
+    }
+    return n;
+}
+
+static void commit_word(Qwen3AsrContext *s, const char *w)
+{
+    if (s->ncw == STITCH_MAX) {
+        av_free(s->cw[0]);
+        memmove(s->cw, s->cw + 1, (STITCH_MAX - 1) * sizeof(*s->cw));
+        s->ncw--;
+    }
+    s->cw[s->ncw++] = av_strdup(w);
+}
+
+// Re-transcribe the whole rolling buffer, then emit only the words that extend what
+// has already been committed: find the longest overlap between the committed tail and
+// the new hypothesis head, and output the remainder.
+#define HOLDBACK 2   // volatile tail words held until the next window confirms them
+
+static void run_sliding(AVFilterContext *ctx, AVFrame *frame, int final)
+{
+    Qwen3AsrContext *s = ctx->priv;
+    if (s->buffer_fill < QWEN3ASR_SAMPLE_RATE / 2)   // need at least 0.5 s
+        return;
+    if (ensure_loaded(ctx) < 0)
+        return;
+
+    int n = qwen3asr_transcribe(s->asr, s->audio_buffer, s->buffer_fill, 0, s->text, TEXT_CAP);
+    if (n <= 0)
+        return;
+
+    char *copy = av_strdup(s->text);
+    if (!copy)
+        return;
+    char *words[1024];
+    int nw = split_words(copy, words, FF_ARRAY_ELEMS(words));
+
+    // The new hypothesis re-covers recent audio, so the words we already committed
+    // appear somewhere inside it. Find the longest committed-suffix that matches a
+    // contiguous run in the hypothesis and emit what follows that run.
+    int emit_from = 0, maxL = FFMIN(s->ncw, nw);
+    for (int L = maxL; L >= 1; L--) {
+        int hit = -1;
+        for (int p = 0; p + L <= nw; p++) {
+            int ok = 1;
+            for (int i = 0; i < L; i++)
+                if (!word_eq(s->cw[s->ncw - L + i], words[p + i])) { ok = 0; break; }
+            if (ok) { hit = p + L; break; }
+        }
+        if (hit >= 0) { emit_from = hit; break; }
+    }
+
+    // Hold back the last couple words (they are the least stable); the next window
+    // will re-decode and confirm them. Flush everything on the final call.
+    int end = final ? nw : FFMAX(emit_from, nw - HOLDBACK);
+    for (int i = emit_from; i < end; i++) {
+        commit_word(s, words[i]);
+        if (s->avio_context) {
+            avio_write(s->avio_context, words[i], strlen(words[i]));
+            avio_w8(s->avio_context, ' ');
+        }
+    }
+    if (end > emit_from && s->avio_context)
+        avio_flush(s->avio_context);
+    av_free(copy);
 }
 
 static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
@@ -110,16 +226,8 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
     if (samples == 0)
         return;
 
-    if (!s->asr) {   // lazy load: once, in the instance that actually runs
-        s->asr = qwen3asr_load(s->model_path, 0, 0);   // 0 threads => all performance cores
-        if (!s->asr) {
-            av_log(ctx, AV_LOG_ERROR, "Failed to load Qwen3-ASR model: %s\n", s->model_path);
-            return;
-        }
-        s->text = av_malloc(TEXT_CAP);
-        if (!s->text)
-            return;
-    }
+    if (ensure_loaded(ctx) < 0)
+        return;
 
     const int64_t start_ms = s->buffer_start_ms;
     const float duration = (float) samples / QWEN3ASR_SAMPLE_RATE;
@@ -177,19 +285,34 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *frame)
     const int samples = frame->nb_samples;
     const float *in = (const float *) frame->data[0];
 
-    if (s->buffer_fill + samples > s->buffer_cap)
-        run_transcription(ctx, frame, s->buffer_fill);
-
-    if (!s->buffer_fill)
-        s->buffer_start_ms = av_rescale_q(frame->pts, (AVRational){1000, 1},
-                                          (AVRational){inlink->time_base.den, inlink->time_base.num});
-
-    int n = FFMIN(samples, s->buffer_cap - s->buffer_fill);
-    memcpy(s->audio_buffer + s->buffer_fill, in, n * sizeof(*s->audio_buffer));
-    s->buffer_fill += n;
-
-    if (s->buffer_fill >= s->buffer_cap)
-        run_transcription(ctx, frame, s->buffer_fill);
+    if (s->step_samples > 0) {
+        // Overlapping mode: keep a rolling context window, dropping the oldest
+        // samples to make room, and re-transcribe every `step` of new audio.
+        if (s->buffer_fill + samples > s->buffer_cap) {
+            int drop = FFMIN(s->buffer_fill + samples - s->buffer_cap, s->buffer_fill);
+            memmove(s->audio_buffer, s->audio_buffer + drop, (s->buffer_fill - drop) * sizeof(*s->audio_buffer));
+            s->buffer_fill -= drop;
+        }
+        int n = FFMIN(samples, s->buffer_cap - s->buffer_fill);
+        memcpy(s->audio_buffer + s->buffer_fill, in, n * sizeof(*s->audio_buffer));
+        s->buffer_fill += n;
+        s->since_last += n;
+        if (s->since_last >= s->step_samples) {
+            run_sliding(ctx, frame, 0);
+            s->since_last = 0;
+        }
+    } else {
+        if (s->buffer_fill + samples > s->buffer_cap)
+            run_transcription(ctx, frame, s->buffer_fill);
+        if (!s->buffer_fill)
+            s->buffer_start_ms = av_rescale_q(frame->pts, (AVRational){1000, 1},
+                                              (AVRational){inlink->time_base.den, inlink->time_base.num});
+        int n = FFMIN(samples, s->buffer_cap - s->buffer_fill);
+        memcpy(s->audio_buffer + s->buffer_fill, in, n * sizeof(*s->audio_buffer));
+        s->buffer_fill += n;
+        if (s->buffer_fill >= s->buffer_cap)
+            run_transcription(ctx, frame, s->buffer_fill);
+    }
 
     s->next_pts = frame->pts + av_rescale_q(samples, (AVRational){1, inlink->sample_rate}, inlink->time_base);
     return ff_filter_frame(outlink, frame);
@@ -211,7 +334,10 @@ static int push_last_frame(AVFilterLink *outlink)
     if (s->next_pts != AV_NOPTS_VALUE)
         s->next_pts += av_rescale_q(1, (AVRational){1, outlink->sample_rate}, outlink->time_base);
 
-    run_transcription(ctx, frame, s->buffer_fill);
+    if (s->step_samples > 0)
+        run_sliding(ctx, frame, 1);     // final flush of the tail
+    else
+        run_transcription(ctx, frame, s->buffer_fill);
     return ff_filter_frame(outlink, frame);
 }
 
@@ -270,6 +396,7 @@ static int query_formats(const AVFilterContext *ctx,
 static const AVOption qwen3asr_options[] = {
     { "model", "Path to the Qwen3-ASR .bin model", OFFSET(model_path), AV_OPT_TYPE_STRING, .flags = FLAGS },
     { "queue", "Transcription window size", OFFSET(queue), AV_OPT_TYPE_DURATION, {.i64 = 10000000}, 1000000, HOURS, .flags = FLAGS },
+    { "step", "Overlap step for live output (0 = disjoint windows)", OFFSET(step), AV_OPT_TYPE_DURATION, {.i64 = 0}, 0, HOURS, .flags = FLAGS },
     { "destination", "Output file for the transcript ('-' for stdout)", OFFSET(destination), AV_OPT_TYPE_STRING, {.str = ""}, .flags = FLAGS },
     { "format", "Transcript format (text|srt|json)", OFFSET(format), AV_OPT_TYPE_STRING, {.str = "text"}, .flags = FLAGS },
     { NULL }
