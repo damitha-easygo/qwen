@@ -66,15 +66,10 @@ static av_cold int init(AVFilterContext *ctx)
         return AVERROR(EINVAL);
     }
 
-    s->asr = qwen3asr_load(s->model_path, 0, 0);   // 0 threads => all performance cores
-    if (!s->asr) {
-        av_log(ctx, AV_LOG_ERROR, "Failed to load Qwen3-ASR model: %s\n", s->model_path);
-        return AVERROR(EIO);
-    }
-
-    s->text = av_malloc(TEXT_CAP);
-    if (!s->text)
-        return AVERROR(ENOMEM);
+    // The ffmpeg CLI builds the filtergraph, then rebuilds it once the real input
+    // format is known, so init() runs on a throwaway context too. Defer the heavy
+    // model load to first use (run_transcription) so it happens once, in the
+    // instance that actually processes audio.
 
     s->buffer_cap = av_rescale(s->queue, QWEN3ASR_SAMPLE_RATE, AV_TIME_BASE);
     s->audio_buffer = av_malloc_array(s->buffer_cap, sizeof(*s->audio_buffer));
@@ -112,8 +107,19 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
 {
     Qwen3AsrContext *s = ctx->priv;
     samples = FFMAX(0, FFMIN(samples, s->buffer_fill));
-    if (!s->asr || samples == 0)
+    if (samples == 0)
         return;
+
+    if (!s->asr) {   // lazy load: once, in the instance that actually runs
+        s->asr = qwen3asr_load(s->model_path, 0, 0);   // 0 threads => all performance cores
+        if (!s->asr) {
+            av_log(ctx, AV_LOG_ERROR, "Failed to load Qwen3-ASR model: %s\n", s->model_path);
+            return;
+        }
+        s->text = av_malloc(TEXT_CAP);
+        if (!s->text)
+            return;
+    }
 
     const int64_t start_ms = s->buffer_start_ms;
     const float duration = (float) samples / QWEN3ASR_SAMPLE_RATE;
@@ -149,6 +155,7 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
             }
             if (buf) {
                 avio_write(s->avio_context, buf, strlen(buf));
+                avio_flush(s->avio_context);   // stream each window out immediately
                 av_freep(&buf);
             }
         }
